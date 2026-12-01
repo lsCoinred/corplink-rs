@@ -1,0 +1,17 @@
+[Unit]
+Description=Corplink client written in Rust
+Documentation=https://github.com/lsCoinred/corplink-rs/tree/systemd
+StartLimitIntervalSec=0
+After=network.target
+
+[Service]
+WorkingDirectory=/etc/corplink
+Type=simple
+ExecStart=/usr/bin/corplink-rs /etc/corplink/config.json
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

@@ -25,7 +25,7 @@
 ### linux/macos
 
 ```bash
-git clone https://github.com/lsCoinred/corplink-rs --depth 1
+git clone https://github.com/lsCoinred/corplink-rs --branch systemd --depth 1
 cd corplink-rs
 # build libwg
 cd libwg
@@ -66,6 +66,24 @@ cargo build --release
 ```bash
 corplink-rs config.json
 ```
+
+## systemd 服务（Linux）
+
+Arch Linux 软件包会安装默认服务和多实例模板。手工安装时，将二进制放到 `/usr/bin/corplink-rs`，将 `systemd/` 下的两个单元安装到 `/etc/systemd/system/`，再运行 `sudo systemctl daemon-reload`。
+
+默认服务读取 `/etc/corplink/config.json`。配置完成后启动服务。
+
+```bash
+sudo systemctl start corplink-rs.service
+```
+
+实例服务按实例名读取配置。例如，`corplink-rs@test.service` 读取 `/etc/corplink/test.json`，配置文件名需避开保留的 `cookies.json`。
+
+```bash
+sudo systemctl start corplink-rs@test.service
+```
+
+服务失败后等待 5 秒重启，停止超时为 20 秒。
 
 ## windows 使用说明
 
