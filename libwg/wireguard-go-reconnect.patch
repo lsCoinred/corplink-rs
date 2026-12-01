@@ -1,0 +1,673 @@
+diff --git a/conn/bind_tcp.go b/conn/bind_tcp.go
+index e672359380216b4db4e2985e13cf2a934e6db652..53891395c4a45b836a50e3a932fec4b72755888e 100644
+--- a/conn/bind_tcp.go
++++ b/conn/bind_tcp.go
+@@ -1,11 +1,13 @@
+ package conn
+ 
+ import (
++	"errors"
+ 	"io"
+ 	"net"
+ 	"net/netip"
+ 	"runtime"
+ 	"sync"
++	"time"
+ 
+ 	"golang.zx2c4.com/wireguard/common"
+ )
+@@ -17,8 +19,14 @@ var (
+ // MaxSegmentSize ref: device.MaxSegmentSize, we choose the max
+ const MaxSegmentSize = 65535
+ 
++const (
++	tcpDialTimeout  = 5 * time.Second
++	tcpWriteTimeout = 10 * time.Second
++)
++
+ func NewTCPBind() Bind {
+ 	return &TcpBind{
++		closed: true,
+ 		dataPool: sync.Pool{
+ 			New: func() any {
+ 				data := &recvData{
+@@ -31,9 +39,11 @@ func NewTCPBind() Bind {
+ }
+ 
+ type TcpBind struct {
+-	// TODO: do we need mutex?
++	mu         sync.Mutex // guards lifecycle and connection cache changes
++	sendMu     sync.Mutex // serializes sends across a connection's lifetime
+ 	tcpConnMap common.SyncMap[string, *net.TCPConn]
+ 	listener   *net.TCPListener
++	closed     bool
+ 
+ 	dataPool  sync.Pool
+ 	recvChan  chan *recvData
+@@ -60,33 +70,52 @@ type recvData struct {
+ 	endpoint Endpoint
+ }
+ 
+-func (t *TcpBind) makeReceive() ReceiveFunc {
+-	return func(bufs [][]byte, sizes []int, eps []Endpoint) (n int, err error) {
++func (t *TcpBind) makeReceive(recvChan <-chan *recvData, closeChan <-chan struct{}) ReceiveFunc {
++	return func(bufs [][]byte, sizes []int, eps []Endpoint) (int, error) {
+ 		if len(bufs) == 0 {
+ 			return 0, nil
+ 		}
+-
+-		count := 0
+ 		select {
+-		case <-t.closeChan:
++		case <-closeChan:
+ 			return 0, net.ErrClosed
+-		case data := <-t.recvChan:
++		case data := <-recvChan:
+ 			if data == nil {
+ 				return 0, nil
+ 			}
+-			sizes[count] = data.size
+-			copy(bufs[count], data.buff[:sizes[count]])
+-			eps[count] = data.endpoint
+-			t.dataPool.Put(data)
+-			count++
+-			return count, nil
++			defer t.dataPool.Put(data)
++			if data.size > len(bufs[0]) {
++				return 0, io.ErrShortBuffer
++			}
++			sizes[0] = data.size
++			copy(bufs[0], data.buff[:data.size])
++			eps[0] = data.endpoint
++			return 1, nil
+ 		}
+ 	}
+ }
+ 
+-func (t *TcpBind) handleConn(conn *net.TCPConn, endpoint Endpoint) {
++// A reader from an old socket must not remove its replacement from the cache.
++func (t *TcpBind) forgetConn(endpoint Endpoint, conn *net.TCPConn) {
++	t.mu.Lock()
++	if cached, ok := t.tcpConnMap.Load(endpoint.DstToString()); ok && cached == conn {
++		t.tcpConnMap.Delete(endpoint.DstToString())
++	}
++	t.mu.Unlock()
++	conn.Close()
++}
++
++func configureTCPConn(conn *net.TCPConn) error {
++	if err := conn.SetKeepAliveConfig(net.KeepAliveConfig{
++		Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3,
++	}); err != nil {
++		return err
++	}
++	return setTCPUserTimeout(conn)
++}
++
++func (t *TcpBind) handleConn(conn *net.TCPConn, endpoint Endpoint, recvChan chan<- *recvData, closeChan <-chan struct{}) {
+ 	go func() {
+-		defer conn.Close()
++		defer t.forgetConn(endpoint, conn)
+ 		for {
+ 			data := t.dataPool.Get().(*recvData)
+ 			// read uint32 size header
+@@ -110,99 +139,126 @@ func (t *TcpBind) handleConn(conn *net.TCPConn, endpoint Endpoint) {
+ 			data.size = size
+ 			data.endpoint = endpoint
+ 			select {
+-			case <-t.closeChan:
++			case <-closeChan:
+ 				t.dataPool.Put(data)
+ 				return
+-			default:
++			case recvChan <- data:
++				// The receiver returns the frame to the pool after copying it.
+ 			}
+-			t.recvChan <- data
+ 		}
+ 	}()
+ }
+ 
+-func (t *TcpBind) accept() {
++func (t *TcpBind) accept(listener *net.TCPListener, recvChan chan<- *recvData, closeChan <-chan struct{}) {
+ 	for {
+-		conn, err := t.listener.AcceptTCP()
++		conn, err := listener.AcceptTCP()
+ 		if err != nil {
+ 			return
+ 		}
+-		addrPort := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
+-		endpoint := &StdNetEndpoint{AddrPort: addrPort}
++		if err := configureTCPConn(conn); err != nil {
++			conn.Close()
++			continue
++		}
++		endpoint := &StdNetEndpoint{AddrPort: conn.RemoteAddr().(*net.TCPAddr).AddrPort()}
++		t.mu.Lock()
++		if t.closed || t.listener != listener {
++			t.mu.Unlock()
++			conn.Close()
++			return
++		}
++		old, _ := t.tcpConnMap.Load(endpoint.DstToString())
+ 		t.tcpConnMap.Store(endpoint.DstToString(), conn)
+-		t.handleConn(conn, endpoint)
++		t.handleConn(conn, endpoint, recvChan, closeChan)
++		t.mu.Unlock()
++		if old != nil {
++			old.Close()
++		}
+ 	}
+ }
+ 
+-func (t *TcpBind) Open(port uint16) (fns []ReceiveFunc, actualPort uint16, err error) {
+-	t.recvChan = make(chan *recvData)
+-	t.closeChan = make(chan struct{})
+-
+-	t.listener, err = net.ListenTCP("tcp", &net.TCPAddr{Port: int(port)})
++func (t *TcpBind) Open(port uint16) ([]ReceiveFunc, uint16, error) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if !t.closed {
++		return nil, 0, errors.New("TCP bind is already open")
++	}
++	listener, err := net.ListenTCP("tcp", &net.TCPAddr{Port: int(port)})
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+-	go t.accept()
+-	fn := t.makeReceive()
+-	return []ReceiveFunc{fn}, port, nil
++	t.listener = listener
++	t.recvChan, t.closeChan = make(chan *recvData), make(chan struct{})
++	t.closed = false
++	go t.accept(listener, t.recvChan, t.closeChan)
++	return []ReceiveFunc{t.makeReceive(t.recvChan, t.closeChan)}, uint16(listener.Addr().(*net.TCPAddr).Port), nil
+ }
+ 
+ func (t *TcpBind) Close() error {
+-	var err error
+-	t.tcpConnMap.Range(func(endpoint string, v *net.TCPConn) bool {
+-		e := v.Close()
+-		if e != nil {
+-			err = e
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.closed {
++		return nil
++	}
++	t.closed = true
++	close(t.closeChan)
++	var first error
++	t.tcpConnMap.Range(func(endpoint string, conn *net.TCPConn) bool {
++		t.tcpConnMap.Delete(endpoint)
++		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && first == nil {
++			first = err
+ 		}
+ 		return true
+ 	})
+-	if t.listener != nil {
+-		_ = t.listener.Close()
+-	}
+-	if t.closeChan != nil {
+-		close(t.closeChan)
++	if err := t.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) && first == nil {
++		first = err
+ 	}
+-	return err
++	return first
+ }
+ 
+ func (t *TcpBind) getConn(endpoint Endpoint) (*net.TCPConn, error) {
+-	conn, ok := t.tcpConnMap.Load(endpoint.DstToString())
+-	if ok {
+-		return conn, nil
+-	}
+-
+-	ip := make(net.IP, net.IPv6len)
+-	if endpoint.DstIP().Is6() {
+-		as16 := endpoint.DstIP().As16()
+-		copy(ip, as16[:])
+-	} else {
+-		as4 := endpoint.DstIP().As4()
+-		copy(ip, as4[:])
+-		ip = ip[:4]
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.closed {
++		return nil, net.ErrClosed
+ 	}
+-	addr := &net.TCPAddr{
+-		IP:   ip,
+-		Port: int(endpoint.(*StdNetEndpoint).Port()),
++	if conn, ok := t.tcpConnMap.Load(endpoint.DstToString()); ok {
++		return conn, nil
+ 	}
+-	conn, err := net.DialTCP("tcp", nil, addr)
++	connection, err := net.DialTimeout("tcp", endpoint.DstToString(), tcpDialTimeout)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	t.handleConn(conn, endpoint)
++	conn := connection.(*net.TCPConn)
++	if err := configureTCPConn(conn); err != nil {
++		conn.Close()
++		return nil, err
++	}
++	// Publish before starting the reader: even immediate EOF must evict this socket.
+ 	t.tcpConnMap.Store(endpoint.DstToString(), conn)
++	t.handleConn(conn, endpoint, t.recvChan, t.closeChan)
+ 	return conn, nil
+ }
+ 
+ func (t *TcpBind) Send(bufs [][]byte, endpoint Endpoint) error {
++	t.sendMu.Lock()
++	defer t.sendMu.Unlock()
+ 	conn, err := t.getConn(endpoint)
+ 	if err != nil {
+ 		return err
+ 	}
++	if err := conn.SetWriteDeadline(time.Now().Add(tcpWriteTimeout)); err != nil {
++		t.forgetConn(endpoint, conn)
++		return err
++	}
+ 	for _, buf := range bufs {
+-		var l reqLen
+-		l.FromLen(len(buf))
+-		b := net.Buffers{l[:], buf}
+-		_, err := b.WriteTo(conn)
+-		if err != nil {
++		if len(buf) > MaxSegmentSize {
++			return errors.New("TCP frame exceeds maximum size")
++		}
++		var header reqLen
++		header.FromLen(len(buf))
++		frame := net.Buffers{header[:], buf}
++		if _, err := frame.WriteTo(conn); err != nil {
++			t.forgetConn(endpoint, conn)
+ 			return err
+ 		}
+ 	}
+diff --git a/conn/bind_tcp_burst_diagnostic_test.go b/conn/bind_tcp_burst_diagnostic_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c153d13b2db89efa20a0864dad2f576e024e0fdc
+--- /dev/null
++++ b/conn/bind_tcp_burst_diagnostic_test.go
+@@ -0,0 +1,59 @@
++package conn
++
++import (
++	"bytes"
++	"encoding/binary"
++	"net"
++	"testing"
++)
++
++func TestDiagnosticTCPBurstReceiveIntegrity(t *testing.T) {
++	bind := NewTCPBind().(*TcpBind)
++	receivers, _, err := bind.Open(0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer bind.Close()
++	address := bind.listener.Addr().(*net.TCPAddr)
++	client, err := net.DialTCP("tcp", nil, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: address.Port})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++	const packets = 1024
++	const size = 16384
++	writeDone := make(chan error, 1)
++	go func() {
++		frame := make([]byte, 4+size)
++		binary.LittleEndian.PutUint32(frame, size)
++		for seq := 0; seq < packets; seq++ {
++			for i := 4; i < len(frame); i++ {
++				frame[i] = byte(seq)
++			}
++			binary.LittleEndian.PutUint64(frame[4:], uint64(seq))
++			if _, err := client.Write(frame); err != nil {
++				writeDone <- err
++				return
++			}
++		}
++		writeDone <- nil
++	}()
++	bufs := [][]byte{make([]byte, MaxSegmentSize)}
++	sizes := make([]int, 1)
++	endpoints := make([]Endpoint, 1)
++	for seq := 0; seq < packets; seq++ {
++		n, err := receivers[0](bufs, sizes, endpoints)
++		if err != nil || n != 1 {
++			t.Fatalf("receive %d: n=%d err=%v", seq, n, err)
++		}
++		if sizes[0] != size {
++			t.Fatalf("packet %d: size=%d", seq, sizes[0])
++		}
++		if binary.LittleEndian.Uint64(bufs[0][:8]) != uint64(seq) || !bytes.Equal(bufs[0][8:size], bytes.Repeat([]byte{byte(seq)}, size-8)) {
++			t.Fatalf("packet corruption/reordering at packet %d", seq)
++		}
++	}
++	if err := <-writeDone; err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/conn/bind_tcp_reconnect_test.go b/conn/bind_tcp_reconnect_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aabcb2e6c2794f7e37f4586e6a297b35df319da
+--- /dev/null
++++ b/conn/bind_tcp_reconnect_test.go
+@@ -0,0 +1,213 @@
++package conn
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"sync"
++	"testing"
++	"time"
++)
++
++func reconnectTestServer(t *testing.T) (*net.TCPListener, Endpoint) {
++	t.Helper()
++	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { listener.Close() })
++	return listener, &StdNetEndpoint{AddrPort: netip.MustParseAddrPort(listener.Addr().String())}
++}
++
++func reconnectTestBind(t *testing.T) *TcpBind {
++	t.Helper()
++	bind := NewTCPBind().(*TcpBind)
++	if _, _, err := bind.Open(0); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { bind.Close() })
++	return bind
++}
++
++func reconnectAccept(t *testing.T, listener *net.TCPListener) *net.TCPConn {
++	t.Helper()
++	listener.SetDeadline(time.Now().Add(3 * time.Second))
++	conn, err := listener.AcceptTCP()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close() })
++	return conn
++}
++
++func reconnectRead(conn *net.TCPConn) ([]byte, error) {
++	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++	var header reqLen
++	if _, err := io.ReadFull(conn, header[:]); err != nil {
++		return nil, err
++	}
++	if header.Len() > MaxSegmentSize {
++		return nil, fmt.Errorf("invalid frame size")
++	}
++	frame := make([]byte, header.Len())
++	_, err := io.ReadFull(conn, frame)
++	return frame, err
++}
++
++func TestTCPReconnectAfterRemoteEOF(t *testing.T) {
++	listener, endpoint := reconnectTestServer(t)
++	bind := reconnectTestBind(t)
++	if err := bind.Send([][]byte{[]byte("before")}, endpoint); err != nil {
++		t.Fatal(err)
++	}
++	first := reconnectAccept(t, listener)
++	if data, err := reconnectRead(first); err != nil || string(data) != "before" {
++		t.Fatalf("first frame: %q %v", data, err)
++	}
++	old, _ := bind.tcpConnMap.Load(endpoint.DstToString())
++	first.Close()
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		if _, ok := bind.tcpConnMap.Load(endpoint.DstToString()); !ok {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("EOF did not evict cached TCP socket")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	if err := bind.Send([][]byte{[]byte("after")}, endpoint); err != nil {
++		t.Fatal(err)
++	}
++	second := reconnectAccept(t, listener)
++	if data, err := reconnectRead(second); err != nil || string(data) != "after" {
++		t.Fatalf("reconnected frame: %q %v", data, err)
++	}
++	if current, _ := bind.tcpConnMap.Load(endpoint.DstToString()); current == old {
++		t.Fatal("stale TCP socket reused")
++	}
++}
++
++func TestTCPWriteFailureEvictsCachedSocket(t *testing.T) {
++	listener, endpoint := reconnectTestServer(t)
++	bind := reconnectTestBind(t)
++	old, err := net.DialTCP("tcp4", nil, listener.Addr().(*net.TCPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer := reconnectAccept(t, listener)
++	old.Close()
++	peer.Close()
++	bind.tcpConnMap.Store(endpoint.DstToString(), old)
++	if err := bind.Send([][]byte{[]byte("fail")}, endpoint); err == nil {
++		t.Fatal("closed socket write unexpectedly succeeded")
++	}
++	if _, ok := bind.tcpConnMap.Load(endpoint.DstToString()); ok {
++		t.Fatal("failed socket stayed cached")
++	}
++	if err := bind.Send([][]byte{[]byte("recovered")}, endpoint); err != nil {
++		t.Fatal(err)
++	}
++	peer = reconnectAccept(t, listener)
++	if data, err := reconnectRead(peer); err != nil || string(data) != "recovered" {
++		t.Fatalf("retry: %q %v", data, err)
++	}
++}
++
++func TestTCPOldReaderCannotEvictReplacement(t *testing.T) {
++	listener, endpoint := reconnectTestServer(t)
++	bind := reconnectTestBind(t)
++	old, err := net.DialTCP("tcp4", nil, listener.Addr().(*net.TCPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	reconnectAccept(t, listener)
++	current, err := net.DialTCP("tcp4", nil, listener.Addr().(*net.TCPAddr))
++	if err != nil {
++		t.Fatal(err)
++	}
++	reconnectAccept(t, listener)
++	bind.tcpConnMap.Store(endpoint.DstToString(), current)
++	bind.forgetConn(endpoint, old)
++	if actual, ok := bind.tcpConnMap.Load(endpoint.DstToString()); !ok || actual != current {
++		t.Fatal("old reader removed replacement connection")
++	}
++}
++
++func TestTCPConcurrentSendKeepsFramesIntact(t *testing.T) {
++	listener, endpoint := reconnectTestServer(t)
++	bind := reconnectTestBind(t)
++	const senders, packets = 8, 32
++	done := make(chan error, 1)
++	go func() {
++		listener.SetDeadline(time.Now().Add(3 * time.Second))
++		conn, err := listener.AcceptTCP()
++		if err != nil {
++			done <- err
++			return
++		}
++		defer conn.Close()
++		seen := map[uint64]bool{}
++		for count := 0; count < senders*packets; count++ {
++			frame, err := reconnectRead(conn)
++			if err != nil {
++				done <- err
++				return
++			}
++			if len(frame) != 1024 {
++				done <- fmt.Errorf("frame length %d", len(frame))
++				return
++			}
++			tag := binary.LittleEndian.Uint64(frame)
++			if seen[tag] || !bytes.Equal(frame[8:], bytes.Repeat([]byte{byte(tag >> 32)}, 1016)) {
++				done <- fmt.Errorf("interleaved or duplicate frame")
++				return
++			}
++			seen[tag] = true
++		}
++		done <- nil
++	}()
++	var workers sync.WaitGroup
++	for sender := 0; sender < senders; sender++ {
++		workers.Add(1)
++		go func(sender int) {
++			defer workers.Done()
++			for packet := 0; packet < packets; packet++ {
++				frame := bytes.Repeat([]byte{byte(sender)}, 1024)
++				binary.LittleEndian.PutUint64(frame, uint64(sender)<<32|uint64(packet))
++				if err := bind.Send([][]byte{frame}, endpoint); err != nil {
++					t.Errorf("send failed: %v", err)
++					return
++				}
++			}
++		}(sender)
++	}
++	workers.Wait()
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestTCPBindCloseReopenDoesNotReuseOldLifecycle(t *testing.T) {
++	bind := NewTCPBind().(*TcpBind)
++	readers, _, err := bind.Open(0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := bind.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err := bind.Close(); err != nil {
++		t.Fatalf("second Close: %v", err)
++	}
++	if _, _, err := bind.Open(0); err != nil {
++		t.Fatal(err)
++	}
++	defer bind.Close()
++	if _, err := readers[0]([][]byte{make([]byte, MaxSegmentSize)}, make([]int, 1), make([]Endpoint, 1)); err == nil {
++		t.Fatal("old receiver attached to reopened bind")
++	}
++}
+diff --git a/conn/bind_tcp_timeout_linux.go b/conn/bind_tcp_timeout_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e21a799aa8e91d5b6f3cbe9725ae4fd58c4fb5f2
+--- /dev/null
++++ b/conn/bind_tcp_timeout_linux.go
+@@ -0,0 +1,22 @@
++//go:build linux
++
++package conn
++
++import (
++	"golang.org/x/sys/unix"
++	"net"
++)
++
++func setTCPUserTimeout(conn *net.TCPConn) error {
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return err
++	}
++	var socketError error
++	if err := raw.Control(func(fd uintptr) {
++		socketError = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, 30000)
++	}); err != nil {
++		return err
++	}
++	return socketError
++}
+diff --git a/conn/bind_tcp_timeout_linux_test.go b/conn/bind_tcp_timeout_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1185f22f0ee0a15f9a60c123f6f60d100320de61
+--- /dev/null
++++ b/conn/bind_tcp_timeout_linux_test.go
+@@ -0,0 +1,52 @@
++//go:build linux
++
++package conn
++
++import (
++	"golang.org/x/sys/unix"
++	"testing"
++)
++
++func TestTCPDeadPeerSocketOptions(t *testing.T) {
++	listener, endpoint := reconnectTestServer(t)
++	bind := reconnectTestBind(t)
++	conn, err := bind.getConn(endpoint)
++	if err != nil {
++		t.Fatal(err)
++	}
++	reconnectAccept(t, listener)
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var timeout, enabled, idle, interval, count int
++	var optionError error
++	err = raw.Control(func(fd uintptr) {
++		for _, item := range []struct {
++			level, name int
++			value       *int
++		}{
++			{unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, &timeout},
++			{unix.SOL_SOCKET, unix.SO_KEEPALIVE, &enabled},
++			{unix.IPPROTO_TCP, unix.TCP_KEEPIDLE, &idle},
++			{unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, &interval},
++			{unix.IPPROTO_TCP, unix.TCP_KEEPCNT, &count},
++		} {
++			value, err := unix.GetsockoptInt(int(fd), item.level, item.name)
++			if err != nil {
++				optionError = err
++				return
++			}
++			*item.value = value
++		}
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if optionError != nil {
++		t.Fatal(optionError)
++	}
++	if timeout != 30000 || enabled != 1 || idle != 15 || interval != 5 || count != 3 {
++		t.Fatalf("unexpected dead-peer options timeout=%d keepalive=%d idle=%d interval=%d count=%d", timeout, enabled, idle, interval, count)
++	}
++}
+diff --git a/conn/bind_tcp_timeout_other.go b/conn/bind_tcp_timeout_other.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..93aa426fae17006fe603ab3e39ccfc320f3b5903
+--- /dev/null
++++ b/conn/bind_tcp_timeout_other.go
+@@ -0,0 +1,7 @@
++//go:build !linux
++
++package conn
++
++import "net"
++
++func setTCPUserTimeout(conn *net.TCPConn) error { return nil }

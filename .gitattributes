@@ -1,0 +1,2 @@
+/libwg/build.sh text eol=lf
+/libwg/wireguard-go-reconnect.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

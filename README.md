@@ -25,14 +25,13 @@
 ### linux/macos
 
 ```bash
-git clone https://github.com/PinkD/corplink-rs --depth 1
+git clone https://github.com/lsCoinred/corplink-rs --depth 1
 cd corplink-rs
 # build libwg
 cd libwg
 ./build.sh
-# if you are using Windows, you can clone and build libwg maunally
-# ref: wireguard-go/Makefile:libwg
 
+cd ..
 cargo build --release
 # install corplink-rs to your PATH
 mv target/release/corplink-rs /usr/bin/
@@ -40,7 +39,7 @@ mv target/release/corplink-rs /usr/bin/
 
 ### windows
 
-**前提**: 需要 Go (≥1.22)、GCC (MinGW-w64)、make、Rust (GNU 工具链)。
+**前提**: 需要 Go (≥1.23.1)、GCC (MinGW-w64)、Git、tar 和 Rust (GNU 工具链)。
 
 安装工具链后，在 **PowerShell** 中执行：
 
@@ -56,8 +55,8 @@ rustup default stable-x86_64-pc-windows-gnu
 cargo build --release
 ```
 
-> 编译的 `build.ps1` 会调用 `make libwg`，该目标会以 `CGO_ENABLED=1` 编译 Go 代码。
-> MinGW GCC 需要在 PATH 中，且 make 需要支持 bash 风格环境变量语法。
+> 构建脚本会先在临时目录中应用 TCP 重连补丁，再以 `CGO_ENABLED=1` 编译 Go 代码。
+> MinGW GCC 需要在 PATH 中。
 > 也可在 MSYS2 UCRT64 环境中执行 `./build.sh`（同样需要 Go + GCC）。
 
 # 用法
@@ -65,18 +64,7 @@ cargo build --release
 > **该程序需要 root 权限来启动 `wg-go` (windows 上需要管理员权限)**
 
 ```bash
-# direct
 corplink-rs config.json
-# systemd
-# config is /etc/corplink/config.json
-systemctl start corplink-rs.service
-# auto start
-systemctl enable corplink-rs.service
-
-# systemd with custom config
-# config is /etc/corplink/test.json
-# NOTE: cookies.json is reserved by cookie storage
-systemctl start corplink-rs@test.service
 ```
 
 ## windows 使用说明

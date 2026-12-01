@@ -238,7 +238,7 @@ async fn run() -> Result<()> {
 }
 
 // Resolve when the process is asked to terminate: ctrl+c (SIGINT) or, on unix,
-// SIGTERM (sent by `docker stop`, systemd, `kill`, etc). Handling SIGTERM lets
+// SIGTERM (sent by `docker stop`, `kill`, etc). Handling SIGTERM lets
 // the graceful shutdown path run — notably the feilian_v1 logout that releases
 // the server-side terminal slot, which is otherwise leaked on every stop.
 async fn wait_for_shutdown_signal() {

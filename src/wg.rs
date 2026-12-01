@@ -209,83 +209,135 @@ impl UAPIClient {
     }
 
     pub async fn check_wg_connection(&mut self) {
-        // default refresh key timeout of wg is 2 min
-        // we set wg connection timeout to 5 min
-        let interval = time::Duration::from_secs(5 * 60);
-        let mut ticker = tokio::time::interval(interval);
-        let mut timeout = false;
-        // consume the first tick
+        let started = time::Instant::now();
+        let mut ticker = tokio::time::interval(WG_CHECK_INTERVAL);
         ticker.tick().await;
-        while !timeout {
+        let mut failures = 0;
+        loop {
             ticker.tick().await;
-
-            let name = self.name.as_str();
-            let data = match uapi(b"get=1\n\n") {
-                Ok(data) => data,
-                Err(e) => {
-                    log::warn!("failed to call uapi for {}: {}", name, e);
+            let result = uapi(b"get=1\n\n")
+                .and_then(|data| String::from_utf8(data).context("invalid uapi response encoding"))
+                .and_then(|data| handshake_timestamp(&data));
+            let last = match result {
+                Ok(last) => {
+                    failures = 0;
+                    last
+                }
+                Err(error) => {
+                    failures += 1;
+                    log::warn!(
+                        "failed to check {} handshake ({}/3): {}",
+                        self.name,
+                        failures,
+                        error
+                    );
+                    if failures >= 3 {
+                        return;
+                    }
                     continue;
                 }
             };
-            let s = match String::from_utf8(data) {
-                Ok(s) => s,
-                Err(err) => {
-                    log::warn!("failed to parse uapi response for {}: {}", name, err);
-                    continue;
+            let now = chrono::Utc::now().timestamp();
+            if handshake_expired(last, now, started.elapsed()) {
+                if last == 0 {
+                    log::warn!(
+                        "{} has not completed its first handshake within {}s",
+                        self.name,
+                        WG_INITIAL_HANDSHAKE_TIMEOUT.as_secs()
+                    );
+                } else {
+                    log::warn!(
+                        "{} handshake is {}s old, exceeding {}s",
+                        self.name,
+                        now.saturating_sub(last),
+                        WG_HANDSHAKE_TIMEOUT.as_secs()
+                    );
                 }
-            };
-            for line in s.split('\n') {
-                if line.starts_with("last_handshake_time_sec") {
-                    let last = match line.trim_end().split('=').next_back() {
-                        Some(v) => v,
-                        None => {
-                            log::warn!("unexpected uapi line: {}", line);
-                            continue;
-                        }
-                    };
-                    match last.parse::<i64>() {
-                        Ok(timestamp) => {
-                            if timestamp == 0 {
-                                // do nothing because it's invalid
-                            } else if let Some(nt) = chrono::DateTime::from_timestamp(timestamp, 0)
-                            {
-                                let now = chrono::Utc::now().to_utc();
-                                let t = now - nt;
-                                let tt = nt.to_utc();
-                                let lt = tt.with_timezone(&chrono::Local);
-                                if let Ok(elapsed) = t.to_std() {
-                                    let elapsed = elapsed.as_secs_f32();
-                                    log::info!(
-                                        "last handshake is at {lt}, elapsed time {elapsed}s"
-                                    );
-                                    if let Ok(interval_dur) = chrono::Duration::from_std(interval) {
-                                        if t > interval_dur {
-                                            log::warn!(
-                                                    "last handshake is at {}, elapsed time {}s more than {}s",
-                                                    lt,
-                                                    elapsed,
-                                                    interval.as_secs()
-                                                );
-                                            timeout = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            log::warn!("parse last handshake of {} fail: {}", name, err)
-                        }
-                    }
-                    break;
-                } else if line.starts_with("errno") {
-                    if line != "errno=0" {
-                        log::warn!("uapi of {} return: fail: {}", name, line)
-                    }
-                } else if line.is_empty() {
-                    // reach end
-                    break;
-                }
+                return;
             }
+            log::debug!("{} handshake age: {}s", self.name, now.saturating_sub(last));
         }
+    }
+}
+
+const WG_CHECK_INTERVAL: time::Duration = time::Duration::from_secs(10);
+// Normal WireGuard rekeying is around two minutes. Keep a three-minute grace.
+const WG_HANDSHAKE_TIMEOUT: time::Duration = time::Duration::from_secs(180);
+const WG_INITIAL_HANDSHAKE_TIMEOUT: time::Duration = time::Duration::from_secs(45);
+
+fn handshake_timestamp(response: &str) -> Result<i64> {
+    let status = response
+        .lines()
+        .find_map(|line| line.strip_prefix("errno="))
+        .context("uapi response missing status")?;
+    if status != "0" {
+        return Err(anyhow!("uapi status {}", status));
+    }
+    let timestamp = response
+        .lines()
+        .find_map(|line| line.strip_prefix("last_handshake_time_sec="))
+        .context("uapi response missing handshake timestamp")?
+        .parse::<i64>()
+        .context("invalid handshake timestamp")?;
+    if timestamp < 0 {
+        return Err(anyhow!("negative handshake timestamp"));
+    }
+    Ok(timestamp)
+}
+
+fn handshake_expired(last: i64, now: i64, startup_elapsed: time::Duration) -> bool {
+    if last == 0 {
+        return startup_elapsed >= WG_INITIAL_HANDSHAKE_TIMEOUT;
+    }
+    now.saturating_sub(last) > WG_HANDSHAKE_TIMEOUT.as_secs() as i64
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    #[test]
+    fn initial_handshake_must_not_wait_forever() {
+        assert!(!handshake_expired(0, 1000, time::Duration::from_secs(44)));
+        assert!(handshake_expired(0, 1000, time::Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn normal_rekeying_and_backwards_clock_are_not_outages() {
+        assert!(!handshake_expired(
+            850,
+            1000,
+            time::Duration::from_secs(1000)
+        ));
+        assert!(!handshake_expired(
+            820,
+            1000,
+            time::Duration::from_secs(1000)
+        ));
+        assert!(handshake_expired(
+            819,
+            1000,
+            time::Duration::from_secs(1000)
+        ));
+        assert!(!handshake_expired(
+            1001,
+            1000,
+            time::Duration::from_secs(1000)
+        ));
+    }
+
+    #[test]
+    fn missing_peer_and_uapi_errors_are_not_healthy() {
+        assert_eq!(
+            handshake_timestamp("last_handshake_time_sec=123\nerrno=0\n\n").unwrap(),
+            123
+        );
+        assert_eq!(
+            handshake_timestamp("last_handshake_time_sec=0\nerrno=0\n\n").unwrap(),
+            0
+        );
+        assert!(handshake_timestamp("errno=0\n\n").is_err());
+        assert!(handshake_timestamp("last_handshake_time_sec=123\nerrno=1\n").is_err());
+        assert!(handshake_timestamp("last_handshake_time_sec=-1\nerrno=0\n").is_err());
     }
 }

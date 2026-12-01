@@ -8,34 +8,39 @@ pkgdesc='Corplink client written in Rust'
 arch=('i686' 'x86_64')
 url='https://github.com/PinkD/corplink-rs'
 license=('GPL-2.0-only')
-makedepends=('cargo' 'go' 'clang')
+makedepends=('cargo' 'go' 'clang' 'git')
 source=(
-  "$pkgname.$pkgver.tar.gz"::"https://github.com/PinkD/corplink-rs/archive/$pkgver.tar.gz"
-  "wireguard-go"::"git+https://github.com/PinkD/wireguard-go"
+  "wireguard-go"::"git+https://github.com/PinkD/wireguard-go#branch=libwg"
 )
 
 # use SKIP to avoid update PKGBUILD everytime
 sha256sums=(
   'SKIP'
-  'SKIP'
 )
 backup=(etc/corplink/config.json)
 
-build() {
-  # build libwg
-  cd "$srcdir/wireguard-go"
-  make libwg
-  cp libwg.* "$srcdir/$_pkgbase-$pkgver/libwg/"
+prepare() {
+  local repo_dir revision wireguard_revision
+  repo_dir=$(cd "$startdir/.." && pwd)
+  local -a repo_git=(git -c "safe.directory=$repo_dir" -C "$repo_dir")
+  revision=$("${repo_git[@]}" rev-parse HEAD)
+  wireguard_revision=$("${repo_git[@]}" rev-parse "$revision:libwg/wireguard-go")
 
-  # build corplink-rs
-  cd "$srcdir/$_pkgbase-$pkgver"
+  # Package the current fork revision and the WireGuard commit it pins.
+  rm -rf -- "$srcdir/$_pkgbase"
+  mkdir -- "$srcdir/$_pkgbase"
+  "${repo_git[@]}" archive "$revision" | tar -x -C "$srcdir/$_pkgbase"
+  git -C "$srcdir/wireguard-go" checkout --detach "$wireguard_revision"
+}
+
+build() {
+  cd "$srcdir/$_pkgbase"
+  ./libwg/build.sh "$srcdir/wireguard-go"
   cargo build --release
 }
 
 package() {
-  cd "$srcdir/$_pkgbase-$pkgver"
+  cd "$srcdir/$_pkgbase"
   install -Dm 755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
   install -Dm 600 "config/config.json" "$pkgdir/etc/corplink/config.json"
-  install -Dm 644 "systemd/$pkgname.service" "$pkgdir/usr/lib/systemd/system/$pkgname.service"
-  install -Dm 644 "systemd/$pkgname@.service" "$pkgdir/usr/lib/systemd/system/$pkgname@.service"
 }
